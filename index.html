@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#14142b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Çetele">
+  <title>Çetele</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="app"></main>
+
+  <nav class="tabbar">
+    <button data-tab="bugun" class="active"><span class="ti">✓</span><span>Bugün</span></button>
+    <button data-tab="tablo"><span class="ti">▦</span><span>Tablo</span></button>
+    <button data-tab="istatistik"><span class="ti">📊</span><span>İstatistik</span></button>
+    <button data-tab="ayarlar"><span class="ti">⚙︎</span><span>Ayarlar</span></button>
+  </nav>
+
+  <div id="modal" class="modal hidden"></div>
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
