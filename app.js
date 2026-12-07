@@ -34,7 +34,95 @@ function load() {
   } catch (e) { /* bozuk veri: sıfırdan başla */ }
   return { items: DEFAULT_ITEMS.map(i => ({ ...i })), entries: {}, created: todayKey() };
 }
-function save() { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
+/* what: 'config' | 'YYYY-MM' (ay) | 'all' — bulutta hangi belge değişti */
+function save(what = 'config') {
+  try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) { /* depolama yok */ }
+  if (what === 'all') {
+    dirty.add('config');
+    Object.keys(state.entries).forEach(k => dirty.add(k.slice(0, 7)));
+    knownMonths.forEach(m => dirty.add(m));
+  } else dirty.add(what);
+  scheduleSync();
+}
+
+/* ---------------- bulut eşitleme (Claude artifact db) ----------------
+   data/users/<id>/config      → { items, created }
+   data/users/<id>/m-YYYY-MM   → { days: { 'YYYY-MM-DD': { maddeId: değer } } }
+   Aynı hesapla açılan her cihaz (iPad, iPhone) aynı veriyi görür. */
+let db = null, uid = null;
+const dirty = new Set();
+const knownMonths = new Set();
+let syncTimer = null, syncing = false;
+
+function scheduleSync() {
+  if (!db || !uid) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(flush, 700);
+}
+function monthBody(m) {
+  const days = {};
+  Object.keys(state.entries).forEach(k => { if (k.slice(0, 7) === m) days[k] = state.entries[k]; });
+  return { days };
+}
+async function flush() {
+  if (syncing || !dirty.size) return;
+  syncing = true;
+  const col = db.collection('data/users/' + uid);
+  try {
+    while (dirty.size) {
+      const what = dirty.values().next().value;
+      dirty.delete(what);
+      const body = what === 'config' ? { items: state.items, created: state.created } : monthBody(what);
+      try { await col.doc(what === 'config' ? 'config' : 'm-' + what).set(body); }
+      catch (e) {
+        if (e && e.code === 'unavailable') { dirty.add(what); await new Promise(r => setTimeout(r, 1500 + Math.random() * 1000)); }
+        else { setCloud('Kaydedilemedi'); }
+      }
+    }
+    setCloud('Bulutta ✓');
+  } finally { syncing = false; }
+}
+let cloudText = '';
+function setCloud(t) { cloudText = t; const el = document.getElementById('cloud'); if (el) el.textContent = t; }
+
+async function initCloud() {
+  if (!window.claude || !window.claude.use) return;
+  try {
+    db = await window.claude.use('db');
+    const user = await window.claude.use('user');
+    uid = user ? await user.id() : null;
+  } catch (e) { db = null; }
+  if (!db || !uid) { db = null; return; }
+  setCloud('Bağlanıyor…');
+  let first = true;
+  const timer = setTimeout(() => setCloud('Buluta ulaşılamadı, cihazda kaydediliyor'), 10000);
+  db.collection('data/users/' + uid).onSnapshot(snap => {
+    if (!snap.metadata.fromCache) clearTimeout(timer);
+    if (snap.metadata.hasPendingWrites || dirty.size || syncing) return; // kendi yazmamız sürüyor
+    if (first && snap.empty) {
+      if (snap.metadata.fromCache) return;
+      first = false;
+      save('all'); // ilk açılış: bu cihazdaki veriyi buluta yükle
+      return;
+    }
+    first = false;
+    const entries = {};
+    let cfg = null;
+    snap.docs.forEach(d => {
+      const b = d.data() || {};
+      if (d.id === 'config') cfg = b;
+      else if (d.id.startsWith('m-')) {
+        knownMonths.add(d.id.slice(2));
+        Object.assign(entries, b.days || {});
+      }
+    });
+    if (cfg && Array.isArray(cfg.items)) { state.items = cfg.items; state.created = cfg.created || state.created; }
+    state.entries = entries;
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) { /* yok */ }
+    setCloud(snap.metadata.fromCache ? 'Bağlanıyor…' : 'Bulutta ✓');
+    if ($modal.classList.contains('hidden')) render();
+  }, () => { clearTimeout(timer); setCloud('Bulut bağlantısı koptu, cihazda kaydediliyor'); });
+}
 
 /* ---------------- dates ---------------- */
 function keyOf(d) {
@@ -53,7 +141,7 @@ function setV(k, id, v) {
   if (v === undefined || v === null || v === 0) delete state.entries[k][id];
   else state.entries[k][id] = v;
   if (!Object.keys(state.entries[k]).length) delete state.entries[k];
-  save();
+  save(k.slice(0, 7));
 }
 function isDone(item, v) {
   if (item.type === 'number') return (v || 0) > 0 && (!item.goal || v >= item.goal);
@@ -120,7 +208,7 @@ function renderBugun() {
   <div class="head">
     <div class="grow">
       <h1>${isToday ? 'Bugün' : k === addDays(todayKey(), -1) ? 'Dün' : shortDate(k)}</h1>
-      <div class="sub">${longDate(k)}</div>
+      <div class="sub">${longDate(k)}${db ? ` · <span id="cloud">${esc(cloudText)}</span>` : ''}</div>
     </div>
     <div class="daynav">
       <button class="iconbtn" data-act="day" data-n="-1" aria-label="Önceki gün">‹</button>
@@ -266,17 +354,9 @@ function renderAyarlar() {
   });
   html += `<div class="btnrow"><button class="btn" data-act="add">+ Yeni madde</button></div>
 
-  <div class="section-title">Yedek</div>
-  <p class="note">Veriler bu cihazda saklanır. iPad ile iPhone arasında taşımak ya da yedek almak için dışa aktar / içe aktar kullan.</p>
-  <div class="btnrow">
-    <button class="btn ghost" data-act="export">⬇︎ Dışa aktar</button>
-    <button class="btn ghost" data-act="import">⬆︎ İçe aktar</button>
-    <button class="btn ghost" data-act="csv">▦ Excel (CSV)</button>
-  </div>
-  <input type="file" id="importfile" accept="application/json,.json" hidden>
-
-  <div class="section-title">Kurulum</div>
-  <p class="note">iPhone / iPad: Safari'de bu sayfayı aç → Paylaş → <b>Ana Ekrana Ekle</b>. Uygulama gibi açılır, internetsiz de çalışır.</p>
+  <div class="section-title">Kayıt <small id="cloud">${esc(cloudText || 'Bu cihazda')}</small></div>
+  <p class="note">${db ? 'Veriler Claude hesabına kaydediliyor: iPad ve iPhone\'da aynı hesapla açınca aynı çeteleyi görürsün.' : 'Veriler bu cihazda saklanıyor.'}</p>
+  <div class="btnrow"><button class="btn ghost" data-act="backup">Yedek al / geri yükle</button></div>
 
   <div class="btnrow" style="margin-top:28px"><button class="btn danger" data-act="reset">Tüm kayıtları sil</button></div>`;
   $app.innerHTML = html;
@@ -285,6 +365,18 @@ function renderAyarlar() {
 /* ---------------- modals ---------------- */
 const $modal = document.getElementById('modal');
 function closeModal() { $modal.classList.add('hidden'); $modal.innerHTML = ''; }
+/* confirm() yerine sayfa içi onay penceresi */
+function ask(msg, okLabel = 'Evet', danger = false) {
+  return new Promise(res => {
+    $modal.innerHTML = `<div class="sheet"><h3>${esc(msg)}</h3><div class="btnrow"><span style="flex:1"></span>
+      <button class="btn ghost" data-m="no">Vazgeç</button><button class="btn ${danger ? 'danger' : ''}" data-m="yes">${esc(okLabel)}</button></div></div>`;
+    $modal.classList.remove('hidden');
+    $modal.querySelector('.sheet').onclick = e => {
+      const m = e.target.dataset.m;
+      if (m) { closeModal(); res(m === 'yes'); }
+    };
+  });
+}
 $modal.addEventListener('click', e => { if (e.target === $modal) closeModal(); });
 
 function numModal(k, id) {
@@ -331,9 +423,10 @@ function itemModal(id) {
     const m = e.target.dataset.m;
     if (m === 'cancel') closeModal();
     if (m === 'del') {
-      if (confirm(`"${i.name}" silinsin mi? (Eski kayıtları saklanır ama görünmez.)`)) {
-        state.items = state.items.filter(x => x.id !== id); save(); closeModal(); render();
-      }
+      ask(`"${i.name}" silinsin mi? Eski işaretleri saklanır ama görünmez.`, 'Sil', true).then(ok => {
+        if (ok) { state.items = state.items.filter(x => x.id !== id); save(); }
+        render();
+      });
     }
     if (m === 'save') {
       const name = f('#f-name').value.trim();
@@ -354,35 +447,36 @@ function itemModal(id) {
   };
 }
 
-/* ---------------- export / import ---------------- */
-function download(name, text, type) {
-  const blob = new Blob([text], { type });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob); a.download = name;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-}
-function exportJSON() { download(`cetele-${todayKey()}.json`, JSON.stringify(state, null, 1), 'application/json'); }
-function exportCSV() {
-  const keys = Object.keys(state.entries).sort();
-  const rows = [['Tarih', ...state.items.map(i => i.name)]];
-  keys.forEach(k => rows.push([shortDate(k) + '/' + k.slice(0, 4), ...state.items.map(i => {
-    const v = getV(k, i.id);
-    return i.type === 'number' ? (v || '') : v === 1 ? '✓' : v === -1 ? '✗' : '';
-  })]));
-  download(`cetele-${todayKey()}.csv`, '﻿' + rows.map(r => r.join(';')).join('\n'), 'text/csv');
-}
-function importJSON(file) {
-  const r = new FileReader();
-  r.onload = () => {
-    try {
-      const s = JSON.parse(r.result);
-      if (!Array.isArray(s.items) || typeof s.entries !== 'object') throw new Error();
-      if (!confirm('İçe aktarılan veriler mevcut verilerin yerine geçecek. Devam?')) return;
-      state = s; save(); render(); toast('İçe aktarıldı ✓');
-    } catch (e) { alert('Dosya okunamadı. Çetele yedeği (.json) seçtiğinden emin ol.'); }
+/* ---------------- yedek ---------------- */
+function backupModal() {
+  $modal.innerHTML = `<div class="sheet"><h3>Yedek</h3>
+    <p class="note">Kopyala ile tüm verin panoya alınır; Notlar'a yapıştırıp saklayabilirsin. Geri yüklemek için yedeği aşağıya yapıştır ya da dosya seç.</p>
+    <textarea id="bk" rows="6" placeholder="Yedeği buraya yapıştır"></textarea>
+    <div class="btnrow"><button class="btn ghost" data-m="copy">Kopyala</button><button class="btn ghost" data-m="file">Dosya seç</button>
+      <span style="flex:1"></span><button class="btn ghost" data-m="cancel">Kapat</button><button class="btn" data-m="load">Geri yükle</button></div>
+    <input type="file" id="bkfile" accept="application/json,.json,.txt" hidden></div>`;
+  $modal.classList.remove('hidden');
+  const ta = $modal.querySelector('#bk'), fi = $modal.querySelector('#bkfile');
+  fi.onchange = () => { const f = fi.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => { ta.value = r.result; }; r.readAsText(f); };
+  $modal.querySelector('.sheet').onclick = async e => {
+    const m = e.target.dataset.m;
+    if (m === 'cancel') closeModal();
+    if (m === 'file') fi.click();
+    if (m === 'copy') {
+      try { await navigator.clipboard.writeText(JSON.stringify(state)); toast('Kopyalandı ✓'); }
+      catch (er) { ta.value = JSON.stringify(state); ta.select(); toast('Metni seçip kopyala'); }
+    }
+    if (m === 'load') {
+      let s2;
+      try { s2 = JSON.parse(ta.value); if (!Array.isArray(s2.items) || typeof s2.entries !== 'object') throw 0; }
+      catch (er) { toast('Yedek okunamadı'); return; }
+      if (await ask('Yedek, şimdiki verilerin yerine geçsin mi?', 'Geri yükle', true)) {
+        state = { items: s2.items, entries: s2.entries, created: s2.created || todayKey() };
+        save('all'); toast('Geri yüklendi ✓');
+      }
+      render();
+    }
   };
-  r.readAsText(file);
 }
 
 /* ---------------- events ---------------- */
@@ -422,18 +516,14 @@ $app.addEventListener('click', e => {
     }
     case 'edit': itemModal(id); return;
     case 'add': itemModal(null); return;
-    case 'export': exportJSON(); return;
-    case 'csv': exportCSV(); return;
-    case 'import': {
-      const fi = document.getElementById('importfile');
-      fi.onchange = () => fi.files[0] && importJSON(fi.files[0]);
-      fi.click(); return;
-    }
+    case 'backup': backupModal(); return;
     case 'reset':
-      if (confirm('Bütün işaretler silinecek. Emin misin?') && confirm('Gerçekten? Bu geri alınamaz.')) {
-        state.entries = {}; state.created = todayKey(); save(); toast('Silindi');
-      }
-      break;
+      ask('Bütün işaretler silinecek. Bu geri alınamaz. Emin misin?', 'Hepsini sil', true).then(ok => {
+        if (ok) { const old = Object.keys(state.entries); state.entries = {}; state.created = todayKey();
+          old.forEach(k => knownMonths.add(k.slice(0, 7))); save('all'); toast('Silindi'); }
+        render();
+      });
+      return;
   }
   render();
 });
@@ -463,3 +553,4 @@ if ('serviceWorker' in navigator) {
 }
 
 render();
+initCloud().then(render);
