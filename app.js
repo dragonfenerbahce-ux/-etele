@@ -34,94 +34,126 @@ function load() {
   } catch (e) { /* bozuk veri: sıfırdan başla */ }
   return { items: DEFAULT_ITEMS.map(i => ({ ...i })), entries: {}, created: todayKey() };
 }
-/* what: 'config' | 'YYYY-MM' (ay) | 'all' — bulutta hangi belge değişti */
-function save(what = 'config') {
+function persistLocal() {
   try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) { /* depolama yok */ }
+}
+/* what: 'config' | 'YYYY-MM' (ay) | 'all' — hangi parça değişti.
+   Her parçanın değişme zamanı tutulur; bulutla birleştirirken yeni olan kazanır. */
+function save(what = 'config') {
+  const now = Date.now();
+  if (!state.mts) state.mts = {};
+  const touch = w => { if (w === 'config') state.cts = now; else state.mts[w] = now; dirty.add(w); };
   if (what === 'all') {
-    dirty.add('config');
-    Object.keys(state.entries).forEach(k => dirty.add(k.slice(0, 7)));
-    knownMonths.forEach(m => dirty.add(m));
-  } else dirty.add(what);
+    touch('config');
+    Object.keys(state.entries).forEach(k => touch(k.slice(0, 7)));
+    knownMonths.forEach(touch);
+  } else touch(what);
+  persistLocal();
   scheduleSync();
 }
 
 /* ---------------- bulut eşitleme (Claude artifact db) ----------------
-   data/users/<id>/config      → { items, created }
-   data/users/<id>/m-YYYY-MM   → { days: { 'YYYY-MM-DD': { maddeId: değer } } }
+   data/users/<id>/config      → { items, created, t }
+   data/users/<id>/m-YYYY-MM   → { days: { 'YYYY-MM-DD': { maddeId: değer } }, t }
    Aynı hesapla açılan her cihaz (iPad, iPhone) aynı veriyi görür. */
-let db = null, uid = null;
+let db = null, uid = null, cloudOff = false;
 const dirty = new Set();
 const knownMonths = new Set();
 let syncTimer = null, syncing = false;
 
 function scheduleSync() {
-  if (!db || !uid) return;
+  if (!db || !uid || cloudOff) return;
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(flush, 700);
+  syncTimer = setTimeout(flush, 600);
 }
 function monthBody(m) {
   const days = {};
   Object.keys(state.entries).forEach(k => { if (k.slice(0, 7) === m) days[k] = state.entries[k]; });
-  return { days };
+  return { days, t: (state.mts && state.mts[m]) || Date.now() };
 }
 async function flush() {
-  if (syncing || !dirty.size) return;
+  if (syncing || !dirty.size || !db) return;
   syncing = true;
+  setCloud('Kaydediliyor…');
   const col = db.collection('data/users/' + uid);
+  let ok = true;
   try {
-    while (dirty.size) {
+    while (dirty.size && !cloudOff) {
       const what = dirty.values().next().value;
       dirty.delete(what);
-      const body = what === 'config' ? { items: state.items, created: state.created } : monthBody(what);
+      const body = what === 'config'
+        ? { items: state.items, created: state.created, t: state.cts || Date.now() }
+        : monthBody(what);
       try { await col.doc(what === 'config' ? 'config' : 'm-' + what).set(body); }
       catch (e) {
-        if (e && e.code === 'unavailable') { dirty.add(what); await new Promise(r => setTimeout(r, 1500 + Math.random() * 1000)); }
-        else { setCloud('Kaydedilemedi'); }
+        dirty.add(what);
+        if (e && e.code === 'unavailable') { await new Promise(r => setTimeout(r, 1500 + Math.random() * 1000)); }
+        else { ok = false; cloudOff = true; }
       }
     }
-    setCloud('Bulutta ✓');
+    setCloud(ok ? 'Bulutta ✓' : 'Bu cihazda kaydediliyor');
   } finally { syncing = false; }
+  if (dirty.size && !cloudOff) scheduleSync();
 }
 let cloudText = '';
-function setCloud(t) { cloudText = t; const el = document.getElementById('cloud'); if (el) el.textContent = t; }
+function setCloud(t) {
+  cloudText = t;
+  document.querySelectorAll('.cloud').forEach(el => { el.textContent = t; });
+}
+
+/* Buluttan gelen her parçayı yalnızca bizimkinden yeniyse al; bizimki yeniyse buluta gönder. */
+function mergeRemote(snap) {
+  let changed = false;
+  const remoteMonths = new Set();
+  if (!state.mts) state.mts = {};
+  snap.docs.forEach(d => {
+    const b = d.data() || {};
+    const t = Number(b.t) || 1; // eski sürüm belgelerinde t yok
+    if (d.id === 'config') {
+      if (dirty.has('config')) return;
+      if (Array.isArray(b.items) && t > (state.cts || 0)) {
+        state.items = b.items; state.created = b.created || state.created; state.cts = t; changed = true;
+      } else if (t < (state.cts || 0)) dirty.add('config');
+    } else if (d.id.startsWith('m-')) {
+      const m = d.id.slice(2);
+      knownMonths.add(m); remoteMonths.add(m);
+      if (dirty.has(m)) return;
+      const mine = state.mts[m] || 0;
+      if (t > mine) {
+        Object.keys(state.entries).forEach(k => { if (k.slice(0, 7) === m) delete state.entries[k]; });
+        Object.assign(state.entries, JSON.parse(JSON.stringify(b.days || {})));
+        state.mts[m] = t; changed = true;
+      } else if (t < mine) dirty.add(m);
+    }
+  });
+  if (!snap.metadata.fromCache) {
+    // bulutta hiç olmayan yerel aylar ve ayarlar: yükle
+    Object.keys(state.entries).forEach(k => { const m = k.slice(0, 7); if (!remoteMonths.has(m)) dirty.add(m); });
+    if (!snap.docs.some(d => d.id === 'config')) dirty.add('config');
+  }
+  if (changed) persistLocal();
+  if (dirty.size) scheduleSync();
+  return changed;
+}
 
 async function initCloud() {
   if (!window.claude || !window.claude.use) return;
   try {
     db = await window.claude.use('db');
-    const user = await window.claude.use('user');
+    const user = db ? await window.claude.use('user') : null;
     uid = user ? await user.id() : null;
   } catch (e) { db = null; }
   if (!db || !uid) { db = null; return; }
   setCloud('Bağlanıyor…');
-  let first = true;
-  const timer = setTimeout(() => setCloud('Buluta ulaşılamadı, cihazda kaydediliyor'), 10000);
-  db.collection('data/users/' + uid).onSnapshot(snap => {
-    if (!snap.metadata.fromCache) clearTimeout(timer);
-    if (snap.metadata.hasPendingWrites || dirty.size || syncing) return; // kendi yazmamız sürüyor
-    if (first && snap.empty) {
-      if (snap.metadata.fromCache) return;
-      first = false;
-      save('all'); // ilk açılış: bu cihazdaki veriyi buluta yükle
-      return;
-    }
-    first = false;
-    const entries = {};
-    let cfg = null;
-    snap.docs.forEach(d => {
-      const b = d.data() || {};
-      if (d.id === 'config') cfg = b;
-      else if (d.id.startsWith('m-')) {
-        knownMonths.add(d.id.slice(2));
-        Object.assign(entries, b.days || {});
-      }
-    });
-    if (cfg && Array.isArray(cfg.items)) { state.items = cfg.items; state.created = cfg.created || state.created; }
-    state.entries = entries;
-    try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) { /* yok */ }
-    setCloud(snap.metadata.fromCache ? 'Bağlanıyor…' : 'Bulutta ✓');
-    if ($modal.classList.contains('hidden')) render();
-  }, () => { clearTimeout(timer); setCloud('Bulut bağlantısı koptu, cihazda kaydediliyor'); });
+  const timer = setTimeout(() => setCloud('Bu cihazda kaydediliyor'), 10000);
+  try {
+    db.collection('data/users/' + uid).onSnapshot(snap => {
+      if (!snap.metadata.fromCache) clearTimeout(timer);
+      const changed = mergeRemote(snap);
+      if (!syncing && !dirty.size) setCloud(snap.metadata.fromCache ? 'Bağlanıyor…' : 'Bulutta ✓');
+      if (changed && $modal.classList.contains('hidden')) render();
+    }, () => { clearTimeout(timer); setCloud('Bu cihazda kaydediliyor'); });
+  } catch (e) { clearTimeout(timer); db = null; setCloud(''); }
 }
 
 /* ---------------- dates ---------------- */
@@ -188,57 +220,97 @@ function groups() {
   state.items.forEach(i => { if (!g.includes(i.group)) g.push(i.group); });
   return g;
 }
-let toastT;
-function toast(msg) {
+let toastT, undoFn = null;
+function toast(msg, onUndo) {
   const t = document.getElementById('toast');
-  t.textContent = msg; t.classList.remove('hidden');
-  clearTimeout(toastT); toastT = setTimeout(() => t.classList.add('hidden'), 1800);
+  undoFn = onUndo || null;
+  t.innerHTML = `<span>${esc(msg)}</span>${onUndo ? '<button data-undo>Geri al</button>' : ''}`;
+  t.classList.remove('hidden');
+  clearTimeout(toastT); toastT = setTimeout(() => { t.classList.add('hidden'); undoFn = null; }, onUndo ? 3500 : 1800);
 }
-function buzz() { if (navigator.vibrate) navigator.vibrate(12); }
+document.getElementById('toast').addEventListener('click', e => {
+  if (!e.target.closest('[data-undo]') || !undoFn) return;
+  const f = undoFn; undoFn = null; f();
+  document.getElementById('toast').classList.add('hidden');
+  render();
+});
+/* Bir günün kaydını geri alınabilir şekilde değiştir */
+function withUndo(k, label, change) {
+  const prev = state.entries[k] ? { ...state.entries[k] } : null;
+  change();
+  toast(label, () => {
+    if (prev) state.entries[k] = prev; else delete state.entries[k];
+    save(k.slice(0, 7));
+  });
+}
+function buzz() { try { if (navigator.vibrate) navigator.vibrate(12); } catch (e) { /* yok */ } }
+let popId = null;
+
+const ICON = {
+  check: '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  cross: '<svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>',
+};
 
 /* ---------------- render: Bugün ---------------- */
+function weekStrip(k) {
+  const t = todayKey();
+  let end = addDays(k, 3);
+  if (end > t) end = t;
+  let html = '<div class="week">';
+  for (let n = 6; n >= 0; n--) {
+    const d = addDays(end, -n), dt = dateOf(d);
+    const sc = dayScore(d), has = !!state.entries[d];
+    const miss = !has && d < t && d >= state.created;
+    html += `<button class="wd ${d === k ? 'on' : ''} ${miss ? 'miss' : ''}" data-act="goto" data-k="${d}">
+      <span class="wn">${GUN_KISA[dt.getDay()]}</span>
+      <span class="wr" style="--p:${Math.round(sc * 100)}"><b>${dt.getDate()}</b></span></button>`;
+  }
+  return html + '</div>';
+}
+
 function renderBugun() {
   const k = cur, isToday = k === todayKey();
   const sc = dayScore(k);
   const done = state.items.filter(i => isDone(i, getV(k, i.id))).length;
   const empties = emptyChecks(k);
   const C = 2 * Math.PI * 42;
+  const title = isToday ? 'Bugün' : k === addDays(todayKey(), -1) ? 'Dün' : longDate(k).split(',')[0];
 
   let html = `
   <div class="head">
     <div class="grow">
-      <h1>${isToday ? 'Bugün' : k === addDays(todayKey(), -1) ? 'Dün' : shortDate(k)}</h1>
-      <div class="sub">${longDate(k)}${db ? ` · <span id="cloud">${esc(cloudText)}</span>` : ''}</div>
+      <h1>${title}</h1>
+      <div class="sub">${longDate(k)}${db ? ` · <span class="cloud">${esc(cloudText)}</span>` : ''}</div>
     </div>
     <div class="daynav">
       <button class="iconbtn" data-act="day" data-n="-1" aria-label="Önceki gün">‹</button>
       ${isToday ? '' : '<button class="todaybtn" data-act="today">Bugün</button>'}
-      <button class="iconbtn" data-act="day" data-n="1" aria-label="Sonraki gün" ${isToday ? 'disabled style="opacity:.3"' : ''}>›</button>
+      <button class="iconbtn" data-act="day" data-n="1" aria-label="Sonraki gün" ${isToday ? 'disabled' : ''}>›</button>
     </div>
-  </div>`;
+  </div>
+  ${weekStrip(k)}`;
 
-  // Dün boş kalan varsa hatırlat
   const y = addDays(todayKey(), -1);
   const yEmpty = emptyChecks(y).length;
   if (isToday && yEmpty && state.created <= y) {
-    html += `<button class="stat" data-act="goto" data-k="${y}" style="display:block;width:100%;text-align:left;border:2px solid var(--warn)">
-      <div class="row"><span style="font-size:22px">⚠️</span><span class="nm">Dün ${yEmpty} şey boş kaldı</span><span class="big" style="color:var(--warn)">Doldur ›</span></div></button>`;
+    html += `<button class="warnbar" data-act="goto" data-k="${y}"><span>Dün <b>${yEmpty}</b> şey boş kaldı</span><b>Doldur ›</b></button>`;
   }
 
+  const msg = sc >= 1 ? 'Maşallah, hepsi tamam!' : done === 0 ? 'Henüz bir şey işaretlenmedi' : `${state.items.length - done} şey kaldı`;
   html += `
   <div class="hero">
     <div class="ring">
       <svg width="100%" height="100%" viewBox="0 0 100 100">
-        <circle cx="50" cy="50" r="42" fill="none" stroke="rgba(255,255,255,.25)" stroke-width="10"/>
+        <circle cx="50" cy="50" r="42" fill="none" stroke="rgba(255,255,255,.22)" stroke-width="10"/>
         <circle cx="50" cy="50" r="42" fill="none" stroke="#fff" stroke-width="10" stroke-linecap="round"
-          stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - sc)}"/>
+          stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - sc)}" style="transition:stroke-dashoffset .4s"/>
       </svg>
-      <div class="pct">${Math.round(sc * 100)}%</div>
+      <div class="pct">${done}<small>/${state.items.length}</small></div>
     </div>
-    <div>
-      <h2>${done} / ${state.items.length} tamam</h2>
+    <div class="herotext">
+      <h2>${msg}</h2>
       <p>🔥 ${fillStreak()} gündür çetele tutuyorsun</p>
-      ${empties.length ? `<button class="allbtn" data-act="allok">✓ Boşların hepsini işaretle (${empties.length})</button>` : ''}
+      ${empties.length ? `<button class="allbtn" data-act="allok">${ICON.check} Boşları ✓ yap (${empties.length})</button>` : ''}
     </div>
   </div>`;
 
@@ -252,17 +324,19 @@ function renderBugun() {
 
   if (!state.items.length) html += `<p class="note">Hiç madde yok. Ayarlar'dan ekleyebilirsin.</p>`;
   $app.innerHTML = html;
+  popId = null;
 }
 
 function checkCard(i, k) {
   const v = getV(k, i.id);
   const cls = v === 1 ? 'ok' : v === -1 ? 'no' : '';
-  const st = v === 1 ? 'Kıldım / yaptım' : v === -1 ? 'Kaçırdım' : 'Dokun';
-  return `<div class="item ${cls}" data-act="tap" data-id="${i.id}" role="button">
+  const st = v === 1 ? 'Yaptım' : v === -1 ? 'Kaçırdım' : 'Dokun → ✓';
+  return `<div class="item ${cls} ${popId === i.id ? 'pop' : ''}">
+    <button class="tapzone" data-act="tap" data-id="${i.id}" aria-label="${esc(i.name)}: ${st}"></button>
     <div class="ic">${esc(i.icon || '•')}</div>
     <div class="body"><div class="nm">${esc(i.name)}</div><div class="st">${st}</div></div>
-    <button class="xbtn" data-act="miss" data-id="${i.id}" aria-label="Kaçırdım">✗</button>
-    <div class="mark">${v === 1 ? '✓' : v === -1 ? '✗' : ''}</div>
+    ${v === undefined ? `<button class="xbtn" data-act="miss" data-id="${i.id}" aria-label="${esc(i.name)} kaçırdım">${ICON.cross}</button>` : ''}
+    <div class="mark">${v === 1 ? ICON.check : v === -1 ? ICON.cross : ''}</div>
   </div>`;
 }
 
@@ -354,7 +428,7 @@ function renderAyarlar() {
   });
   html += `<div class="btnrow"><button class="btn" data-act="add">+ Yeni madde</button></div>
 
-  <div class="section-title">Kayıt <small id="cloud">${esc(cloudText || 'Bu cihazda')}</small></div>
+  <div class="section-title">Kayıt <small class="cloud">${esc(cloudText || 'Bu cihazda')}</small></div>
   <p class="note">${db ? 'Veriler Claude hesabına kaydediliyor: iPad ve iPhone\'da aynı hesapla açınca aynı çeteleyi görürsün.' : 'Veriler bu cihazda saklanıyor.'}</p>
   <div class="btnrow"><button class="btn ghost" data-act="backup">Yedek al / geri yükle</button></div>
 
@@ -488,9 +562,9 @@ $app.addEventListener('click', e => {
   switch (act) {
     case 'tap': {
       const v = getV(cur, id);
-      setV(cur, id, v === 1 ? undefined : 1); buzz(); break;
+      setV(cur, id, v === 1 ? undefined : 1); popId = id; buzz(); break;
     }
-    case 'miss': e.stopPropagation(); setV(cur, id, -1); buzz(); break;
+    case 'miss': setV(cur, id, -1); popId = id; buzz(); break;
     case 'num': {
       const v = (getV(cur, id) || 0) + n;
       setV(cur, id, Math.max(0, v)); buzz(); break;
@@ -498,8 +572,8 @@ $app.addEventListener('click', e => {
     case 'numedit': numModal(cur, id); return;
     case 'allok': {
       const em = emptyChecks(cur);
-      em.forEach(i => setV(cur, i.id, 1));
-      toast(`${em.length} madde ✓ — kaçırdıklarını ✗ yap`); break;
+      withUndo(cur, `${em.length} madde ✓ oldu`, () => em.forEach(i => setV(cur, i.id, 1)));
+      break;
     }
     case 'day': cur = addDays(cur, n); if (cur > todayKey()) cur = todayKey(); break;
     case 'today': cur = todayKey(); break;
@@ -548,7 +622,9 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-if ('serviceWorker' in navigator) {
+let inFrame = true;
+try { inFrame = window.top !== window; } catch (e) { /* çerçeve içinde */ }
+if ('serviceWorker' in navigator && !inFrame && location.protocol === 'https:') {
   window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
 }
 
