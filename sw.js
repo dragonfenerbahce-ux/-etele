@@ -1,5 +1,5 @@
 /* Çevrimdışı çalışma: önce ağ, yoksa önbellek */
-const CACHE = 'cetele-v1';
+const CACHE = 'cetele-v3';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 
