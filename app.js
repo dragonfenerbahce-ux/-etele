@@ -400,7 +400,7 @@ function renderBugun() {
         <circle cx="50" cy="50" r="42" fill="none" stroke="#fff" stroke-width="10" stroke-linecap="round"
           stroke-dasharray="${C}" stroke-dashoffset="${C * (1 - sc)}" style="transition:stroke-dashoffset .4s"/>
       </svg>
-      <div class="pct">${done}<small>/${todays.length}</small></div>
+      <div class="pct"><span>${done}<small>/${todays.length}</small></span></div>
     </div>
     <div class="herotext">
       <h2>${msg}</h2>
